@@ -1,116 +1,93 @@
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
 import httpx
+import sqlite3
 import time
 import os
-import sqlite3
-from contextlib import closing
 
-app = FastAPI(title="WindsurfAPI 中转服务（带SQLite）")
+app = FastAPI()
 
-# ====================== 配置项 ======================
+# 配置项（和环境变量保持一致）
 WINDSURF_API_URL = os.getenv("WINDSURF_API_URL", "https://windsurfapi-mbet.onrender.com/v1")
 WINDSURF_API_KEY = os.getenv("WINDSURF_API_KEY", "sk-api-6220099")
-ADMIN_KEY = os.getenv("ADMIN_KEY", "admin-secret-key-123456")
+ADMIN_KEY = os.getenv("ADMIN_KEY", "admin123")
 DB_PATH = "users.db"
 
-# ====================== 数据库初始化 ======================
+# 初始化数据库
 def init_db():
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        with closing(conn.cursor()) as cur:
-            cur.execute('''
-                CREATE TABLE IF NOT EXISTS users (
-                    key TEXT PRIMARY KEY,
-                    quota INTEGER NOT NULL,
-                    used INTEGER NOT NULL DEFAULT 0,
-                    expire INTEGER NOT NULL DEFAULT 0
-                )
-            ''')
-            conn.commit()
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS users
+                 (key TEXT PRIMARY KEY, quota INTEGER, used INTEGER, expire INTEGER)''')
+    conn.commit()
+    conn.close()
 
-# 启动时初始化数据库
 init_db()
 
-class ChatRequest(BaseModel):
-    model: str
-    messages: list
-    temperature: float = 0.7
-    stream: bool = False
+# 健康检查接口（必须保留）
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
-# ====================== 基础转发接口 ======================
-@app.post("/v1/chat/completions")
-async def chat_completions(request: ChatRequest, authorization: str = Header(None)):
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Unauthorized: Missing token")
-    
-    user_key = authorization.split("Bearer ")[1].strip()
-
-    # 从数据库验证用户
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        with closing(conn.cursor()) as cur:
-            cur.execute("SELECT quota, used, expire FROM users WHERE key = ?", (user_key,))
-            row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=401, detail="Unauthorized: Invalid token")
-            quota, used, expire = row
-
-    # 检查状态
-    if expire != 0 and time.time() > expire:
-        raise HTTPException(status_code=403, detail="Quota expired")
-    if used >= quota:
-        raise HTTPException(status_code=429, detail="Quota exceeded")
-
-    # 转发请求
-    async with httpx.AsyncClient(timeout=120) as client:
-        try:
-            response = await client.post(
-                f"{WINDSURF_API_URL}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {WINDSURF_API_KEY}",
-                    "Content-Type": "application/json"
-                },
-                json=request.dict()
-            )
-            response.raise_for_status()
-        except httpx.HTTPError as e:
-            raise HTTPException(status_code=503, detail=f"Upstream service error: {str(e)}")
-
-    # 更新用量
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        with closing(conn.cursor()) as cur:
-            cur.execute("UPDATE users SET used = used + 1 WHERE key = ?", (user_key,))
-            conn.commit()
-
-    return response.json()
-
+# 模型列表接口
 @app.get("/v1/models")
-async def list_models(authorization: str = Header(None)):
+async def models(authorization: str = Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Unauthorized: Missing token")
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    user_key = authorization.split("Bearer ")[1]
     
-    user_key = authorization.split("Bearer ")[1].strip()
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        with closing(conn.cursor()) as cur:
-            cur.execute("SELECT 1 FROM users WHERE key = ?", (user_key,))
-            if not cur.fetchone():
-                raise HTTPException(status_code=401, detail="Unauthorized: Invalid token")
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT 1 FROM users WHERE key = ?", (user_key,))
+    if not c.fetchone():
+        conn.close()
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    conn.close()
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.get(
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(
             f"{WINDSURF_API_URL}/models",
             headers={"Authorization": f"Bearer {WINDSURF_API_KEY}"}
         )
-        response.raise_for_status()
-    return response.json()
+        return resp.json()
 
-# ====================== 管理员接口 ======================
+# 对话接口
+@app.post("/v1/chat/completions")
+async def chat(data: dict, authorization: str = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    user_key = authorization.split("Bearer ")[1]
+    
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT quota, used, expire FROM users WHERE key = ?", (user_key,))
+    row = c.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    quota, used, expire = row
+    
+    if expire != 0 and time.time() > expire:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Quota expired")
+    if used >= quota:
+        conn.close()
+        raise HTTPException(status_code=429, detail="Quota exceeded")
+
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(
+            f"{WINDSURF_API_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {WINDSURF_API_KEY}"},
+            json=data
+        )
+    
+    c.execute("UPDATE users SET used = used + 1 WHERE key = ?", (user_key,))
+    conn.commit()
+    conn.close()
+    return resp.json()
+
+# 管理员添加用户接口
 @app.post("/admin/add-user")
-async def add_user(
-    key: str, 
-    quota: int, 
-    days: int = 30,
-    admin_auth: str = Header(None)
-):
+def add_user(key: str, quota: int, days: int = 30, admin_auth: str = Header(None)):
     if admin_auth != ADMIN_KEY:
         raise HTTPException(status_code=403, detail="Admin auth required")
     
@@ -119,41 +96,14 @@ async def add_user(
         expire_time = int(time.time()) + days * 24 * 60 * 60
 
     try:
-        with closing(sqlite3.connect(DB_PATH)) as conn:
-            with closing(conn.cursor()) as cur:
-                cur.execute('''
-                    INSERT INTO users (key, quota, used, expire)
-                    VALUES (?, ?, 0, ?)
-                ''', (key, quota, expire_time))
-                conn.commit()
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute(
+            "INSERT INTO users (key, quota, used, expire) VALUES (?, ?, 0, ?)",
+            (key, quota, expire_time)
+        )
+        conn.commit()
+        conn.close()
+        return {"status": "success", "message": f"User {key} added"}
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=400, detail="User key already exists")
-
-    return {"status": "success", "message": f"User {key} added with {quota} quota"}
-
-@app.get("/admin/users")
-async def list_users(admin_auth: str = Header(None)):
-    if admin_auth != ADMIN_KEY:
-        raise HTTPException(status_code=403, detail="Admin auth required")
-    
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        with closing(conn.cursor()) as cur:
-            cur.execute("SELECT key, quota, used, expire FROM users")
-            rows = cur.fetchall()
-    
-    return {
-        row[0]: {
-            "quota": row[1],
-            "used": row[2],
-            "expire": row[3]
-        } for row in rows
-    }
-
-# ====================== 健康检查 ======================
-@app.get("/health")
-async def health():
-    return {"status": "ok"}
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000)
